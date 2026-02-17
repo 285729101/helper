@@ -3,6 +3,7 @@ import { mockJobs } from "@tests/support/jobsUtils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { generateMailboxReport, generateWeeklyReports } from "@/jobs/generateWeeklyReports";
 import { getMemberStats } from "@/lib/data/stats";
+import { postGoogleChatMessage } from "@/lib/googleChat/client";
 import { getSlackUsersByEmail, postSlackMessage } from "@/lib/slack/client";
 
 // Mock dependencies
@@ -13,6 +14,11 @@ vi.mock("@/lib/data/stats", () => ({
 vi.mock("@/lib/slack/client", () => ({
   postSlackMessage: vi.fn(),
   getSlackUsersByEmail: vi.fn(),
+}));
+
+vi.mock("@/lib/googleChat/client", async (importOriginal) => ({
+  ...(await importOriginal()),
+  postGoogleChatMessage: vi.fn(),
 }));
 
 vi.mock("@/lib/data/user", async (importOriginal) => ({
@@ -242,5 +248,44 @@ describe("generateMailboxWeeklyReport", () => {
 
     expect(postSlackMessage).not.toHaveBeenCalled();
     expect(result).toBe("No stats found");
+  });
+
+  it("sends to Google Chat when webhook is configured", async () => {
+    const { mailbox } = await userFactory.createRootUser({
+      mailboxOverrides: {
+        slackBotToken: null,
+        slackAlertChannel: null,
+        googleChatWebhookUrl: "https://chat.googleapis.com/v1/spaces/test/messages?key=key&token=token",
+      },
+    });
+
+    vi.mocked(getMemberStats).mockResolvedValue([
+      { id: "user1", email: "john@example.com", displayName: "John Doe", replyCount: 5 },
+    ]);
+
+    const result = await generateMailboxReport({
+      mailbox,
+      slackBotToken: null,
+      slackAlertChannel: null,
+    });
+
+    expect(postSlackMessage).not.toHaveBeenCalled();
+    expect(postGoogleChatMessage).toHaveBeenCalledWith(
+      "https://chat.googleapis.com/v1/spaces/test/messages?key=key&token=token",
+      expect.objectContaining({
+        cardsV2: expect.arrayContaining([
+          expect.objectContaining({
+            cardId: "weekly-report",
+            card: expect.objectContaining({
+              header: expect.objectContaining({
+                title: expect.stringContaining("Last week in the"),
+              }),
+            }),
+          }),
+        ]),
+      }),
+    );
+
+    expect(result).toBe("Report sent");
   });
 });

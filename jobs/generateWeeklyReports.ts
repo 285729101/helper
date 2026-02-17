@@ -6,6 +6,7 @@ import { TIME_ZONE } from "@/jobs/generateDailyReports";
 import { triggerEvent } from "@/jobs/trigger";
 import { getMailbox } from "@/lib/data/mailbox";
 import { getMemberStats, MemberStats } from "@/lib/data/stats";
+import { buildCardV2Message, postGoogleChatMessage, textWidget, dividerWidget } from "@/lib/googleChat/client";
 import { getSlackUsersByEmail, postSlackMessage } from "@/lib/slack/client";
 
 const formatDateRange = (start: Date, end: Date) => {
@@ -14,7 +15,9 @@ const formatDateRange = (start: Date, end: Date) => {
 
 export async function generateWeeklyReports() {
   const mailbox = await getMailbox();
-  if (!mailbox?.slackBotToken || !mailbox.slackAlertChannel) return;
+  const hasSlack = !!(mailbox?.slackBotToken && mailbox?.slackAlertChannel);
+  const hasGoogleChat = !!mailbox?.googleChatWebhookUrl;
+  if (!hasSlack && !hasGoogleChat) return;
 
   await triggerEvent("reports/weekly", {});
 }
@@ -25,16 +28,16 @@ export const generateMailboxWeeklyReport = async () => {
     return;
   }
 
-  // drizzle doesn't appear to do any type narrowing, even though we've filtered for non-null values
-  // @see https://github.com/drizzle-team/drizzle-orm/issues/2956
-  if (!mailbox.slackBotToken || !mailbox.slackAlertChannel) {
+  const hasSlack = !!(mailbox.slackBotToken && mailbox.slackAlertChannel);
+  const hasGoogleChat = !!mailbox.googleChatWebhookUrl;
+  if (!hasSlack && !hasGoogleChat) {
     return;
   }
 
   const result = await generateMailboxReport({
     mailbox,
-    slackBotToken: mailbox.slackBotToken,
-    slackAlertChannel: mailbox.slackAlertChannel,
+    slackBotToken: hasSlack ? mailbox.slackBotToken! : null,
+    slackAlertChannel: hasSlack ? mailbox.slackAlertChannel! : null,
   });
 
   return result;
@@ -46,8 +49,8 @@ export async function generateMailboxReport({
   slackAlertChannel,
 }: {
   mailbox: typeof mailboxes.$inferSelect;
-  slackBotToken: string;
-  slackAlertChannel: string;
+  slackBotToken: string | null;
+  slackAlertChannel: string | null;
 }) {
   const now = toZonedTime(new Date(), TIME_ZONE);
   const lastWeekStart = subWeeks(startOfWeek(now, { weekStartsOn: 0 }), 1);
@@ -62,7 +65,7 @@ export async function generateMailboxReport({
     return "No stats found";
   }
 
-  const slackUsersByEmail = await getSlackUsersByEmail(slackBotToken);
+  const slackUsersByEmail = slackBotToken ? await getSlackUsersByEmail(slackBotToken) : new Map<string, string>();
 
   const allMembersData = processAllMembers(stats, slackUsersByEmail);
 
@@ -142,13 +145,61 @@ export async function generateMailboxReport({
     });
   }
 
-  await postSlackMessage(slackBotToken, {
-    channel: slackAlertChannel,
-    text: formatDateRange(lastWeekStart, lastWeekEnd),
-    blocks,
-  });
+  if (slackBotToken && slackAlertChannel) {
+    await postSlackMessage(slackBotToken, {
+      channel: slackAlertChannel,
+      text: formatDateRange(lastWeekStart, lastWeekEnd),
+      blocks,
+    });
+  }
+
+  if (mailbox.googleChatWebhookUrl) {
+    const plainMembersData = processAllMembersPlainText(stats);
+    const widgets = [];
+
+    if (plainMembersData.activeLines.length > 0) {
+      widgets.push(textWidget(`<b>Team members:</b>\n${plainMembersData.activeLines.join("\n")}`));
+    }
+    if (plainMembersData.inactiveList) {
+      widgets.push(textWidget(`<b>No tickets answered:</b> ${plainMembersData.inactiveList}`));
+    }
+    widgets.push(dividerWidget());
+    if (totalTicketsResolved > 0) {
+      widgets.push(textWidget(`<b>Total replies:</b> ${totalTicketsResolved.toLocaleString()} from ${activeUserCount} ${peopleText}`));
+    }
+
+    const cardMessage = buildCardV2Message({
+      cardId: "weekly-report",
+      title: `Last week in the ${mailbox.name} mailbox`,
+      subtitle: formatDateRange(lastWeekStart, lastWeekEnd),
+      sections: [
+        {
+          widgets,
+        },
+      ],
+    });
+
+    await postGoogleChatMessage(mailbox.googleChatWebhookUrl, cardMessage);
+  }
 
   return "Report sent";
+}
+
+function processAllMembersPlainText(members: MemberStats) {
+  const activeMembers = members.filter((member) => member.replyCount > 0).sort((a, b) => b.replyCount - a.replyCount);
+  const inactiveMembers = members.filter((member) => member.replyCount === 0);
+
+  const activeLines = activeMembers.map((member) => {
+    const userName = member.displayName || member.email || "Unknown";
+    return `- ${userName}: ${member.replyCount.toLocaleString()}`;
+  });
+
+  const inactiveList =
+    inactiveMembers.length > 0
+      ? inactiveMembers.map((member) => member.displayName || member.email || "Unknown").join(", ")
+      : "";
+
+  return { activeLines, inactiveList };
 }
 
 function processAllMembers(members: MemberStats, slackUsersByEmail: Map<string, string>) {

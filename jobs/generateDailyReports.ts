@@ -1,8 +1,9 @@
 import { KnownBlock } from "@slack/web-api";
 import { subHours } from "date-fns";
-import { aliasedTable, and, eq, gt, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { aliasedTable, and, eq, gt, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { db } from "@/db/client";
 import { conversationMessages, conversations, mailboxes, platformCustomers } from "@/db/schema";
+import { buildCardV2Message, postGoogleChatMessage, textWidget } from "@/lib/googleChat/client";
 import { triggerEvent } from "@/jobs/trigger";
 import { getMailbox } from "@/lib/data/mailbox";
 import { postSlackMessage } from "@/lib/slack/client";
@@ -12,7 +13,10 @@ export const TIME_ZONE = "America/New_York";
 export async function generateDailyReports() {
   const mailboxesList = await db.query.mailboxes.findMany({
     columns: { id: true },
-    where: and(isNotNull(mailboxes.slackBotToken), isNotNull(mailboxes.slackAlertChannel)),
+    where: or(
+      and(isNotNull(mailboxes.slackBotToken), isNotNull(mailboxes.slackAlertChannel)),
+      isNotNull(mailboxes.googleChatWebhookUrl),
+    ),
   });
 
   if (!mailboxesList.length) return;
@@ -22,7 +26,9 @@ export async function generateDailyReports() {
 
 export async function generateMailboxDailyReport() {
   const mailbox = await getMailbox();
-  if (!mailbox?.slackBotToken || !mailbox.slackAlertChannel) return;
+  const hasSlack = !!(mailbox?.slackBotToken && mailbox?.slackAlertChannel);
+  const hasGoogleChat = !!mailbox?.googleChatWebhookUrl;
+  if (!mailbox || (!hasSlack && !hasGoogleChat)) return;
 
   const blocks: KnownBlock[] = [
     {
@@ -191,11 +197,39 @@ export async function generateMailboxDailyReport() {
     },
   });
 
-  await postSlackMessage(mailbox.slackBotToken, {
-    channel: mailbox.slackAlertChannel,
-    text: `Daily summary for ${mailbox.name}`,
-    blocks,
-  });
+  if (hasSlack) {
+    await postSlackMessage(mailbox.slackBotToken!, {
+      channel: mailbox.slackAlertChannel!,
+      text: `Daily summary for ${mailbox.name}`,
+      blocks,
+    });
+  }
+
+  if (hasGoogleChat) {
+    const metricsLines = [
+      openCountMessage,
+      answeredCountMessage,
+      openTicketsOverZeroMessage,
+      answeredTicketsOverZeroMessage,
+      avgReplyTimeMessage,
+      vipAvgReplyTimeMessage,
+      avgWaitTimeMessage,
+    ].filter(Boolean);
+
+    const cardMessage = buildCardV2Message({
+      cardId: "daily-report",
+      title: `Daily summary for ${mailbox.name}`,
+      subtitle: new Date().toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" }),
+      sections: [
+        {
+          header: "Metrics",
+          widgets: metricsLines.map((line) => textWidget(line!)),
+        },
+      ],
+    });
+
+    await postGoogleChatMessage(mailbox.googleChatWebhookUrl!, cardMessage);
+  }
 
   return {
     success: true,

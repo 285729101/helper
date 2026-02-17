@@ -6,6 +6,7 @@ import { subHours } from "date-fns";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { generateMailboxDailyReport } from "@/jobs/generateDailyReports";
 import { getMailbox } from "@/lib/data/mailbox";
+import { postGoogleChatMessage } from "@/lib/googleChat/client";
 import { postSlackMessage } from "@/lib/slack/client";
 
 vi.mock("@/lib/data/mailbox", () => ({
@@ -16,17 +17,23 @@ vi.mock("@/lib/slack/client", () => ({
   postSlackMessage: vi.fn(),
 }));
 
+vi.mock("@/lib/googleChat/client", async (importOriginal) => ({
+  ...(await importOriginal()),
+  postGoogleChatMessage: vi.fn(),
+}));
+
 describe("generateMailboxDailyReport", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("skips when mailbox has no slack configuration", async () => {
+  it("skips when mailbox has no slack or Google Chat configuration", async () => {
     vi.mocked(getMailbox).mockResolvedValue({
       id: 1,
       name: "Test Mailbox",
       slackBotToken: null,
       slackAlertChannel: null,
+      googleChatWebhookUrl: null,
       vipThreshold: null,
     } as any);
 
@@ -34,6 +41,7 @@ describe("generateMailboxDailyReport", () => {
 
     expect(result).toBeUndefined();
     expect(postSlackMessage).not.toHaveBeenCalled();
+    expect(postGoogleChatMessage).not.toHaveBeenCalled();
   });
 
   it("skips when there are no open tickets", async () => {
@@ -364,5 +372,54 @@ describe("generateMailboxDailyReport", () => {
       vipAvgReplyTimeMessage: null,
       avgWaitTimeMessage: "• Average time existing open tickets have been open: 12h 0m",
     });
+  });
+
+  it("sends to Google Chat when webhook is configured", async () => {
+    const { mailbox, user } = await userFactory.createRootUser({
+      mailboxOverrides: {
+        slackBotToken: null,
+        slackAlertChannel: null,
+        googleChatWebhookUrl: "https://chat.googleapis.com/v1/spaces/test/messages?key=key&token=token",
+      },
+    });
+
+    vi.mocked(getMailbox).mockResolvedValue(mailbox);
+
+    const endTime = new Date();
+    const midTime = subHours(endTime, 12);
+
+    const { conversation: openConv } = await conversationFactory.create({
+      status: "open",
+      lastUserEmailCreatedAt: midTime,
+    });
+
+    const userMsg = await conversationFactory.createUserEmail(openConv.id, {
+      createdAt: midTime,
+    });
+
+    await conversationFactory.createStaffEmail(openConv.id, user.id, {
+      createdAt: new Date(midTime.getTime() + 3600000),
+      responseToId: userMsg.id,
+    });
+
+    const result = await generateMailboxDailyReport();
+
+    expect(result).toMatchObject({ success: true });
+    expect(postSlackMessage).not.toHaveBeenCalled();
+    expect(postGoogleChatMessage).toHaveBeenCalledWith(
+      "https://chat.googleapis.com/v1/spaces/test/messages?key=key&token=token",
+      expect.objectContaining({
+        cardsV2: expect.arrayContaining([
+          expect.objectContaining({
+            cardId: "daily-report",
+            card: expect.objectContaining({
+              header: expect.objectContaining({
+                title: expect.stringContaining("Daily summary"),
+              }),
+            }),
+          }),
+        ]),
+      }),
+    );
   });
 });

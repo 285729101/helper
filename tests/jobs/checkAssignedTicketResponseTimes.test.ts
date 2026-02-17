@@ -3,11 +3,17 @@ import { userFactory } from "@tests/support/factories/users";
 import { subDays, subHours } from "date-fns";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { checkAssignedTicketResponseTimes } from "@/jobs/checkAssignedTicketResponseTimes";
+import { postGoogleChatMessage } from "@/lib/googleChat/client";
 import { getSlackUsersByEmail, postSlackMessage } from "@/lib/slack/client";
 
 vi.mock("@/lib/slack/client", () => ({
   postSlackMessage: vi.fn(),
   getSlackUsersByEmail: vi.fn(),
+}));
+
+vi.mock("@/lib/googleChat/client", async (importOriginal) => ({
+  ...(await importOriginal()),
+  postGoogleChatMessage: vi.fn(),
 }));
 
 vi.mock("@/lib/data/user", async (importOriginal) => ({
@@ -107,5 +113,42 @@ describe("checkAssignedTicketResponseTimes", () => {
     await checkAssignedTicketResponseTimes();
 
     expect(postSlackMessage).not.toHaveBeenCalled();
+  });
+
+  it("sends a Google Chat alert for overdue assigned tickets", async () => {
+    const { user } = await userFactory.createRootUser({
+      mailboxOverrides: {
+        slackBotToken: null,
+        slackAlertChannel: null,
+        googleChatWebhookUrl: "https://chat.googleapis.com/v1/spaces/test/messages?key=key&token=token",
+        preferences: {},
+      },
+    });
+
+    const overdueDate = subDays(now, 2);
+    await conversationFactory.create({
+      assignedToId: user.id,
+      lastUserEmailCreatedAt: overdueDate,
+      status: "open",
+    });
+
+    await checkAssignedTicketResponseTimes(now);
+
+    expect(postSlackMessage).not.toHaveBeenCalled();
+    expect(postGoogleChatMessage).toHaveBeenCalledWith(
+      "https://chat.googleapis.com/v1/spaces/test/messages?key=key&token=token",
+      expect.objectContaining({
+        cardsV2: expect.arrayContaining([
+          expect.objectContaining({
+            cardId: "assigned-ticket-alert",
+            card: expect.objectContaining({
+              header: expect.objectContaining({
+                title: expect.stringContaining("Assigned Ticket Response Time Alert"),
+              }),
+            }),
+          }),
+        ]),
+      }),
+    );
   });
 });
